@@ -277,8 +277,8 @@ def run(cfg, mc_iters, out_path, seed=7):
 
 # ---------------------------------------------------------------- render
 
-def ray_endpoints(vp, p, W, x_left=560):
-    """过 VP 与 p 的直线在 [x_left, W] 的两端点。"""
+def ray_endpoints(vp, p, W, x_left=0):
+    """过 VP 与 p 的直线在 [x_left, W] 的两端点(默认贯穿整个画面宽度)。"""
     m = (p[1] - vp[1]) / (p[0] - vp[0])
     y_at = lambda x: vp[1] + m * (x - vp[0])
     return (x_left, y_at(x_left)), (W - 1, y_at(W - 1))
@@ -335,7 +335,7 @@ def render(img, vp, fits, p_def, p_atk, p_goal, margin, extras, cfg, out_path):
                           interpolation=cv2.INTER_LANCZOS4)
     s = 110
     ins_d, ins_a = inset(p_def, 3, s), inset(p_atk, 3, s)
-    for ins, x_at, label in [(ins_a, 20, "attacker #56"), (ins_d, 40 + s * 3, "defender")]:
+    for ins, x_at, label in [(ins_a, 20, "attacker"), (ins_d, 40 + s * 3, "defender")]:
         y_at = H - s * 3 - 20
         cv2.rectangle(ov, (x_at - 3, y_at - 3), (x_at + s * 3 + 3, y_at + s * 3 + 3),
                       (255, 255, 255), 2)
