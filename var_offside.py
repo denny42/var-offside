@@ -472,9 +472,14 @@ def pick_mode(cfg_path, image_path=None, mc_iters=4000, players_only=False):
         if not base.get("parallel_lines"):
             sys.exit(f"{cfg_path} 里没有参照线,无法只更新球员点。先跑一次完整 --pick。")
         cfg = base
+        image_changed = base.get("image") != img_path
         cfg["image"] = img_path
         print("\n== 复用已有参照线,只更新球员/参考点 ==")
         print("   前提:此帧与标定帧机位姿态相同(未转动未变焦)!")
+        if image_changed:
+            print("\n== 图片已更换,重新确认球门线参考点 ==")
+            cfg["goal_ref"] = clicks("在真实球门线上任取 1 点(用于确定哪一侧是球门方向)",
+                                     n=1, color="yellow", need=1)[0]
     else:
         cfg = {"image": img_path, "parallel_lines": []}
     if not players_only:
