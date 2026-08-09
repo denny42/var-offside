@@ -1,0 +1,12 @@
+# 个人工作文件(可能含本地绝对路径/私人标注)
+practice*.json
+practice_overlay.png
+Figure_*.png
+*.pdf
+
+# 环境与缓存
+__pycache__/
+*.pyc
+.venv/
+venv/
+VAR_original.png
