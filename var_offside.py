@@ -89,7 +89,7 @@ def robust_fit(pts, tol=1.0, iters=3):
         return None
     for _ in range(iters):
         c = keep.mean(axis=0)
-        _, _, vt = np.linalg.svd(keep - c)
+        _, _, vt = np.linalg.svd(keep - c, full_matrices=False)
         r = (keep - c) @ vt[1]
         mad = np.median(np.abs(r)) + 1e-6
         m = np.abs(r) < max(tol, 3.5 * mad)
@@ -97,7 +97,7 @@ def robust_fit(pts, tol=1.0, iters=3):
             break
         keep = keep[m]
     c = keep.mean(axis=0)
-    _, _, vt = np.linalg.svd(keep - c)
+    _, _, vt = np.linalg.svd(keep - c, full_matrices=False)
     d = vt[0] if vt[0][0] > 0 else -vt[0]
     r = (keep - c) @ vt[1]
     n = np.array([-d[1], d[0]])
@@ -257,22 +257,33 @@ def run(cfg, mc_iters, out_path, seed=7):
     p_off = float((margins > 0).mean()) if len(margins) else float("nan")
     q = np.percentile(margins, [5, 50, 95]) if len(margins) else [np.nan] * 3
 
-    print(f"\n=== 判罚(56号 vs 指定防守队员)===")
-    verdict = "越位 (OFFSIDE)" if margin > 0 else "不越位 (ONSIDE)"
-    mtxt = f"{abs(margin):.0f}px"
+    print(f"\n=== 判罚(进攻队员 vs 指定防守队员)===")
+    if len(margins):
+        if p_off >= 0.9:
+            verdict, vkey = "越位 (OFFSIDE)", "off"
+        elif p_off <= 0.1:
+            verdict, vkey = "不越位 (ONSIDE)", "on"
+        else:
+            verdict, vkey = "无法定论 (TOO CLOSE)", "close"
+    else:
+        verdict, vkey = ("越位 (OFFSIDE)", "off") if margin > 0 else ("不越位 (ONSIDE)", "on")
+    mtxt = f"{margin:+.0f}px"
     if ppm:
-        mtxt += f" ≈ {abs(margin) / ppm:.2f}m"
-    print(f"  结论: {verdict}   边际: {mtxt}")
+        mtxt += f" ≈ {margin / ppm:+.2f}m"
+    print(f"  结论: {verdict}   边际(正=越位方向): {mtxt}")
     print(f"  蒙特卡洛 {len(margins)} 次有效抽样 (弃用 {n_bad}): "
           f"P(越位) = {p_off * 100:.1f}%,边际 5/50/95 分位 = "
           f"{q[0]:.0f} / {q[1]:.0f} / {q[2]:.0f} px")
+    if vkey == "close":
+        print("  说明: 边际小于测量不确定度。规则上与倒数第二人平齐不算越位,存疑利益归进攻方。")
 
     # 5. 渲染
     if out_path:
-        render(img, vp, fits, p_def, p_atk, p_goal, margin, extras, cfg, out_path)
+        render(img, vp, fits, p_def, p_atk, p_goal, margin, extras, cfg, out_path,
+               vkey=vkey, p_off=p_off)
         print(f"\n已输出叠加图: {out_path}")
     return dict(vp=vp.tolist(), margin_px=float(margin), p_offside=p_off,
-                mc_quantiles=[float(x) for x in q])
+                verdict=vkey, mc_quantiles=[float(x) for x in q])
 
 
 # ---------------------------------------------------------------- render
@@ -284,16 +295,19 @@ def ray_endpoints(vp, p, W, x_left=0):
     return (x_left, y_at(x_left)), (W - 1, y_at(W - 1))
 
 
-def render(img, vp, fits, p_def, p_atk, p_goal, margin, extras, cfg, out_path):
+def render(img, vp, fits, p_def, p_atk, p_goal, margin, extras, cfg, out_path,
+           vkey=None, p_off=float("nan")):
     H, W = img.shape[:2]
     ov = img.copy()
+    if vkey is None:
+        vkey = "off" if margin > 0 else "on"
 
     # 越位带:防守线与进攻线之间的区域
     (ax0, ay0), (ax1, ay1) = ray_endpoints(vp, p_atk, W)
     (dx0, dy0), (dx1, dy1) = ray_endpoints(vp, p_def, W)
     band = np.array([[ax0, ay0], [ax1, ay1], [dx1, dy1], [dx0, dy0]], np.int32)
     shade = ov.copy()
-    col_band = (60, 60, 230) if margin > 0 else (80, 200, 80)
+    col_band = {"off": (60, 60, 230), "on": (80, 200, 80), "close": (0, 170, 250)}[vkey]
     cv2.fillPoly(shade, [band], col_band)
     ov = cv2.addWeighted(shade, 0.25, ov, 0.75, 0)
 
@@ -316,14 +330,16 @@ def render(img, vp, fits, p_def, p_atk, p_goal, margin, extras, cfg, out_path):
         cv2.circle(ov, tuple(np.int32(p)), 5, col, -1, cv2.LINE_AA)
         cv2.circle(ov, tuple(np.int32(p)), 5, (255, 255, 255), 1, cv2.LINE_AA)
 
-    verdict = "OFFSIDE" if margin > 0 else "ONSIDE"
+    verdict = {"off": "OFFSIDE", "on": "ONSIDE", "close": "TOO CLOSE TO CALL"}[vkey]
     ppm = cfg.get("px_per_m_at_attacker")
-    txt = f"{verdict}  margin {abs(margin):.0f}px"
+    txt = f"{verdict}  {margin:+.0f}px"
     if ppm:
-        txt += f" (~{abs(margin) / ppm:.1f} m)"
-    cv2.rectangle(ov, (20, 20), (640, 92), (30, 30, 30), -1)
-    cv2.putText(ov, txt, (36, 62), cv2.FONT_HERSHEY_SIMPLEX, 1.1,
-                (60, 60, 255) if margin > 0 else (80, 220, 80), 3, cv2.LINE_AA)
+        txt += f" ({margin / ppm:+.2f} m)"
+    if p_off == p_off:
+        txt += f"  P(off)={p_off * 100:.0f}%"
+    col_txt = {"off": (60, 60, 255), "on": (80, 220, 80), "close": (0, 190, 255)}[vkey]
+    cv2.rectangle(ov, (20, 20), (900, 92), (30, 30, 30), -1)
+    cv2.putText(ov, txt, (36, 62), cv2.FONT_HERSHEY_SIMPLEX, 1.1, col_txt, 3, cv2.LINE_AA)
     cv2.putText(ov, f"VP=({vp[0]:.0f},{vp[1]:.0f})  red=defender line  cyan=attacker",
                 (36, 84), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 200), 1, cv2.LINE_AA)
 
