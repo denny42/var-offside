@@ -536,7 +536,7 @@ def pick_mode(cfg_path, image_path=None, mc_iters=4000, players_only=False):
     print(f"\n配置已写入 {cfg_path}(线名/球员名可在文件里改)")
     plt.ioff()
     plt.close(fig)
-    out = os.path.splitext(cfg_path)[0] + "_overlay.png"
+    out = os.path.splitext(cfg["image"])[0] + "_overlay.png"   # 结果输出到图片同目录
     run(cfg, mc_iters, out)
 
 
