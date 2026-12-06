@@ -24,6 +24,9 @@ import sys
 import cv2
 import numpy as np
 
+from auto_lines import choose_family, detect_specs, families, midfield_candidates, paint_masks
+from geometry import cross, ray_error, segment, solve_vp, usable_vp, validate_geometry
+
 
 # ---------------------------------------------------------------- tracing
 
@@ -85,7 +88,7 @@ def trace_ridge(feat, anchors, axis="h", win=5, barw=4, minc=5.0, step=1,
 def robust_fit(pts, tol=1.0, iters=3):
     """稳健 TLS 直线拟合。返回 dict(线的齐次表示、方向、残差、内点)。"""
     keep = np.asarray(pts, float)
-    if len(keep) < 8:
+    if len(keep) < 8 or not np.isfinite(keep).all() or not np.any(np.ptp(keep, axis=0)):
         return None
     for _ in range(iters):
         c = keep.mean(axis=0)
@@ -108,28 +111,10 @@ def robust_fit(pts, tol=1.0, iters=3):
 
 # ---------------------------------------------------------------- VP solve
 
-def solve_vp(fits):
-    """联合求消失点:最小化 v 到各拟合线的加权距离平方(SVD 零空间)。"""
-    L = []
-    for f in fits:
-        l = f["line"].copy()
-        l /= np.hypot(l[0], l[1])          # 法向归一 -> 残差即像素距离
-        w = np.sqrt(len(f["pts"])) / max(f["rms"], 0.2)
-        L.append(w * l)
-    L = np.array(L)
-    _, _, vt = np.linalg.svd(L)
-    v = vt[-1]
-    if abs(v[2]) < 1e-12:
-        return None, None
-    vp = v[:2] / v[2]
-    resid = [float(abs(l @ np.array([vp[0], vp[1], 1.0])) / np.hypot(l[0], l[1]))
-             for l in (f["line"] for f in fits)]
-    return vp, resid
-
-
-def depth_slope(vp, p):
-    """点 p 所在横线(过 VP)的斜率;所有点需在 VP 同侧,斜率单调对应纵深。"""
-    return (p[1] - vp[1]) / (p[0] - vp[0])
+def depth_angle(vp, p, goal):
+    direction = goal - vp
+    delta = p - vp
+    return np.arctan2(cross(direction, delta), direction @ delta)
 
 
 def signed_margin_px(vp, p_def, p_atk, p_goal):
@@ -153,8 +138,65 @@ def build_features(img):
     yellow = np.where((hue > 12) & (hue < 42) & (sat > 55) & (val > 90),
                       sat * val / 255.0, 0.0)
     yellow = cv2.GaussianBlur(yellow, (3, 3), 0)
-    return {"white": white, "yellow": yellow,
+    masks = paint_masks(hsv)
+    colored = {name: cv2.GaussianBlur(np.where(masks[name], sat * val / 255, 0), (3, 3), 0)
+               for name in ("red", "blue")}
+    return {"white": white, "yellow": yellow, **colored,
             "gray": cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float64)}
+
+
+def fit_reference(feats, spec, scale):
+    pts = trace_ridge(feats[spec.get("feature", "white")], spec["anchors"],
+                      axis=spec.get("axis", "h"), win=spec.get("win", 5),
+                      barw=spec.get("barw", 4), minc=spec.get("minc", 5.0),
+                      ranges=spec.get("ranges"))
+    f = robust_fit(pts, tol=scale / 1600)
+    if f is not None:
+        along = (pts - f["c"]) @ f["d"]
+        residuals = pts @ f["line"][:2] + f["line"][2]
+        bins = np.array_split(residuals[np.argsort(along)], min(8, len(pts) // 4))
+        f.update(name=spec["name"], check_only=spec.get("check_only", False),
+                 marking_id=spec.get("marking_id"),
+                 bend=max(abs(np.median(b)) for b in bins),
+                 role="holdout" if spec.get("check_only") else "fit",
+                 feature=spec.get("feature", "white"))
+    return f
+
+
+def sample_margins(solve_set, vp, p_def, p_atk, p_goal, shape, count, sig_pl, seed):
+    rng = np.random.default_rng(seed)
+    scale = np.hypot(*shape[:2])
+    margins = []
+    for _ in range(count):
+        boot = []
+        for f in solve_set:
+            pts = f["pts"]
+            idx = rng.integers(0, len(pts), len(pts))
+            bf = robust_fit(pts[idx] + rng.normal(0, 0.0002 * scale, pts.shape), iters=1)
+            if bf is not None:
+                boot.append(bf)
+        if len(boot) != len(solve_set):
+            continue
+        v2, _ = solve_vp(boot)
+        d2 = p_def + rng.normal(0, sig_pl, 2)
+        a2 = p_atk + rng.normal(0, sig_pl, 2)
+        points = (d2, a2, p_goal)
+        if (not usable_vp(v2, points, shape)
+                or any((p_goal - v2) @ (p - v2) <= 0 for p in (d2, a2))
+                or any(ray_error(v2, p, p + (p - vp) / np.linalg.norm(p - vp)
+                                 * (0.085 * scale)) > 0.005 * scale for p in points)):
+            continue
+        margins.append(signed_margin_px(v2, d2, a2, p_goal))
+    return np.asarray(margins)
+
+
+def classify(geometry_status, margins):
+    if geometry_status != "verified":
+        return geometry_status, None
+    if not len(margins):
+        return "no_samples", None
+    p_off = float((margins > 0).mean())
+    return ("off" if p_off >= 0.9 else "on" if p_off <= 0.1 else "close"), p_off
 
 
 def run(cfg, mc_iters, out_path, seed=7):
@@ -162,219 +204,143 @@ def run(cfg, mc_iters, out_path, seed=7):
     if img is None:
         sys.exit(f"无法读取图像 {cfg['image']}")
     feats = build_features(img)
-
-    # 1. 追踪并拟合平行参照线
-    fits, report = [], []
+    scale = np.hypot(*img.shape[:2])
+    fits = []
+    failed_holdouts = []
     for spec in cfg["parallel_lines"]:
-        pts = trace_ridge(feats[spec.get("feature", "white")], spec["anchors"],
-                          axis=spec.get("axis", "h"), win=spec.get("win", 5),
-                          barw=spec.get("barw", 4), minc=spec.get("minc", 5.0),
-                          ranges=spec.get("ranges"))
-        f = robust_fit(pts)
+        f = fit_reference(feats, spec, scale)
         if f is None:
-            report.append((spec["name"], 0, None, None, "追踪失败,弃用"))
-            continue
-        f["name"] = spec["name"]
-        f["check_only"] = spec.get("check_only", False)
-        report.append((spec["name"], len(f["pts"]), f["rms"], f["slope"],
-                       "仅校验" if f["check_only"] else "参与拟合"))
-        fits.append(f)
-
-    solve_set = [f for f in fits if not f["check_only"]]
-    if len(solve_set) < 2:
-        sys.exit("有效平行参照线不足 2 条")
-    vp, resid = solve_vp(solve_set)
-    print("=== 参照线拟合 ===")
-    for nm, n, rms, slope, note in report:
-        if rms is None:
-            print(f"  {nm:22s} {note}")
+            print(f"  {spec['name']}: 追踪失败")
+            if spec.get("check_only"):
+                failed_holdouts.append(spec["name"])
         else:
-            print(f"  {nm:22s} n={n:3d} rms={rms:4.2f}px slope={slope:+.4f} [{note}]")
-    print(f"\n消失点 VP = ({vp[0]:.1f}, {vp[1]:.1f}) ; 各线到 VP 距离残差 = "
-          + ", ".join(f"{r:.2f}px" for r in resid))
-    for f in fits:
-        if f["check_only"]:
-            l = f["line"] / np.hypot(f["line"][0], f["line"][1])
-            d = float(abs(l @ np.array([vp[0], vp[1], 1.0])))
-            print(f"  校验线 {f['name']}: 到 VP 距离 {d:.1f}px "
-                  f"({'一致 ✓' if d < 25 else '不一致,与该方向不平行'})")
-
-    # 2. 球员候选点 -> 各自最靠近球门线的部位(与 VP 在哪一侧无关)
+            fits.append(f)
+    candidates = [np.array(c["pt"], float) for role in ("defender", "attacker")
+                  for c in cfg[role]["candidates"]]
     p_goal = np.array(cfg["goal_ref"], float)
-    ang_goal = np.arctan(depth_slope(vp, p_goal))
-    def depth_key(p):
-        """到球门线的角距离,越小越靠近球门线。"""
-        return abs(np.arctan(depth_slope(vp, np.asarray(p, float))) - ang_goal)
-    def best_point(cands):
-        best = min(cands, key=lambda c: depth_key(c["pt"]))
-        return np.array(best["pt"], float), best["name"]
-    p_def, def_nm = best_point(cfg["defender"]["candidates"])
-    p_atk, atk_nm = best_point(cfg["attacker"]["candidates"])
+    geom = validate_geometry(fits, candidates + [p_goal], img.shape)
+    if failed_holdouts:
+        geom.status, geom.reason, geom.vp = "failed", "Untraceable holdout", None
+    vp = geom.vp
+    print("=== 参照线拟合 ===")
+    for i, f in enumerate(fits, 1):
+        print(f"  {i}. {f['name']}: n={len(f['pts'])}, rms={f['rms']:.2f}px [{f['role']}]")
+    for name in dict.fromkeys(name for name, _, _ in geom.checks):
+        checks = [(error, drift) for n, error, drift in geom.checks if n == name]
+        print(f"  留出 {name}: 最大可见段偏差 {max(e for e, _ in checks):.2f}px / "
+              f"球员附近最大漂移 {max(d for _, d in checks):.2f}px")
 
-    margin = signed_margin_px(vp, p_def, p_atk, p_goal)
-    ppm = cfg.get("px_per_m_at_attacker", None)
-
-    # 3. 纵深排序表(球 + 其他登记点)
+    if vp is not None and any((p_goal - vp) @ (p - vp) <= 0 for p in candidates):
+        geom.status, geom.reason, vp = "failed", "Players straddle VP relative to goal", None
+    margin, q, pts = None, [], None
     extras = [(e["name"], np.array(e["pt"], float)) for e in cfg.get("extra_points", [])]
-    table = [("球门线参考点", p_goal),
-             (f"防守方[{cfg['defender']['name']}:{def_nm}]", p_def),
-             (f"进攻方[{cfg['attacker']['name']}:{atk_nm}]", p_atk)] + extras
-    table.sort(key=lambda t: depth_key(t[1]))
-    print("\n=== 纵深排序(最靠近球门线在前;等效距离折算到进攻队员深度)===")
-    dist_atk = np.linalg.norm(p_atk - vp)
-    ang_def = np.arctan(depth_slope(vp, p_def))
-    field_sign = np.sign(ang_def - ang_goal)  # 场内一侧的角度符号
-    for nm, p in table:
-        ang_p = np.arctan(depth_slope(vp, np.asarray(p, float)))
-        m_eq = abs(ang_p - ang_def) * dist_atk * (1 if depth_key(p) < depth_key(p_def) else -1)
-        note = "(球门线之外)" if np.sign(ang_p - ang_goal) == -field_sign and abs(ang_p - ang_goal) > 1e-4 else ""
-        print(f"  {nm:32s} 相对防守队员越位线 {m_eq:+7.1f}px {note}")
-
-    # 4. 蒙特卡洛
-    rng = np.random.default_rng(seed)
-    sig_pl = cfg.get("sigma_player_px", 2.5)
-    margins, n_bad = [], 0
-    for _ in range(mc_iters):
-        boot = []
-        for f in solve_set:
-            pts = f["pts"]
-            idx = rng.integers(0, len(pts), len(pts))
-            bf = robust_fit(pts[idx] + rng.normal(0, 0.3, (len(pts), 2)), iters=1)
-            if bf is not None:
-                boot.append(bf)
-        if len(boot) < 2:
-            n_bad += 1
-            continue
-        v2, _ = solve_vp(boot)
-        xs = [p[0] for _, p in table]
-        if v2 is None or (min(xs) - 200 < v2[0] < max(xs) + 200):
-            n_bad += 1          # VP 落入点云内部,几何退化,弃用该次抽样
-            continue
-        d2 = p_def + rng.normal(0, sig_pl, 2)
-        a2 = p_atk + rng.normal(0, sig_pl, 2)
-        margins.append(signed_margin_px(v2, d2, a2, p_goal))
-    margins = np.array(margins)
-    p_off = float((margins > 0).mean()) if len(margins) else float("nan")
-    q = np.percentile(margins, [5, 50, 95]) if len(margins) else [np.nan] * 3
-
-    print(f"\n=== 判罚(进攻队员 vs 指定防守队员)===")
-    if len(margins):
-        if p_off >= 0.9:
-            verdict, vkey = "越位 (OFFSIDE)", "off"
-        elif p_off <= 0.1:
-            verdict, vkey = "不越位 (ONSIDE)", "on"
+    margins = np.array([])
+    if vp is not None:
+        def best(role):
+            return np.array(min(cfg[role]["candidates"],
+                                key=lambda c: abs(depth_angle(vp, c["pt"], p_goal)))["pt"], float)
+        p_def, p_atk = best("defender"), best("attacker")
+        if ray_error(vp, p_def, p_goal) < 0.002 * scale:
+            geom.status, geom.reason = "unverified", "Ambiguous goal direction"
         else:
-            verdict, vkey = "无法定论 (TOO CLOSE)", "close"
-    else:
-        verdict, vkey = ("越位 (OFFSIDE)", "off") if margin > 0 else ("不越位 (ONSIDE)", "on")
-    mtxt = f"{margin:+.0f}px"
-    if ppm:
-        mtxt += f" ≈ {margin / ppm:+.2f}m"
-    print(f"  结论: {verdict}   边际(正=越位方向): {mtxt}")
-    print(f"  蒙特卡洛 {len(margins)} 次有效抽样 (弃用 {n_bad}): "
-          f"P(越位) = {p_off * 100:.1f}%,边际 5/50/95 分位 = "
-          f"{q[0]:.0f} / {q[1]:.0f} / {q[2]:.0f} px")
-    if vkey == "close":
-        print("  说明: 边际小于测量不确定度。规则上与倒数第二人平齐不算越位,存疑利益归进攻方。")
-
-    # 5. 渲染
+            margin = signed_margin_px(vp, p_def, p_atk, p_goal)
+            pts = (p_def, p_atk)
+        if geom.status == "verified":
+            margins = sample_margins(geom.solve_set, vp, p_def, p_atk, p_goal, img.shape,
+                                     mc_iters, cfg.get("sigma_player_px", 2.5), seed)
+    verdict, p_off = classify(geom.status, margins)
+    labels = {"verified": "参考几何已验证", "failed": "校验失败／无法划线",
+              "unverified": "方向未验证", "no_samples": "无有效抽样",
+              "close": "无法定论（太接近）", "on": "不越位", "off": "越位"}
+    print(f"几何: {labels[geom.status]} ({geom.reason})")
+    print(f"结论: {labels[verdict]}")
+    if margin is not None and verdict in ("off", "on", "close"):
+        ppm = cfg.get("px_per_m_at_attacker")
+        suffix = f"（按配置比例粗略换算 {margin / ppm:+.2f} m，非精度）" if ppm else ""
+        print(f"  图像边际（正=进攻方向）: {margin:+.1f}px{suffix}")
+    if len(margins):
+        q = np.percentile(margins, [5, 50, 95]).tolist()
+        print(f"蒙特卡洛: 有效 {len(margins)}/{mc_iters}, P(越位)={p_off:.1%}, "
+              f"边际 5/50/95 分位={q[0]:.1f}/{q[1]:.1f}/{q[2]:.1f}px")
     if out_path:
-        render(img, vp, fits, p_def, p_atk, p_goal, margin, extras, cfg, out_path,
-               vkey=vkey, p_off=p_off)
-        print(f"\n已输出叠加图: {out_path}")
-    return dict(vp=vp.tolist(), margin_px=float(margin), p_offside=p_off,
-                verdict=vkey, mc_quantiles=[float(x) for x in q])
+        reason = "No valid Monte Carlo samples" if verdict == "no_samples" else geom.reason
+        if not cv2.imwrite(out_path, render(img, vp, fits, pts, extras, verdict, reason, margin, p_off)):
+            raise OSError(f"无法写入叠加图 {out_path}")
+        print(f"已输出叠加图: {out_path}")
+    return dict(vp=vp.tolist() if vp is not None else None, geometry=geom.status,
+                reason=geom.reason, checks=geom.checks, margin_px=margin, p_offside=p_off,
+                verdict=verdict, mc_quantiles=q, mc_valid=len(margins))
 
 
 # ---------------------------------------------------------------- render
 
-def ray_endpoints(vp, p, W, x_left=0):
-    """过 VP 与 p 的直线在 [x_left, W] 的两端点(默认贯穿整个画面宽度)。"""
-    m = (p[1] - vp[1]) / (p[0] - vp[0])
-    y_at = lambda x: vp[1] + m * (x - vp[0])
-    return (x_left, y_at(x_left)), (W - 1, y_at(W - 1))
-
-
-def render(img, vp, fits, p_def, p_atk, p_goal, margin, extras, cfg, out_path,
-           vkey=None, p_off=float("nan")):
-    H, W = img.shape[:2]
+def render(img, vp, fits, pts, extras, verdict, reason, margin, p_off):
+    h, w = img.shape[:2]
     ov = img.copy()
-    if vkey is None:
-        vkey = "off" if margin > 0 else "on"
+    colors = {"fit": (60, 210, 90), "holdout": (230, 180, 30),
+              "duplicate": (150, 150, 150), "rejected": (30, 90, 250)}
+    for i, f in enumerate(fits, 1):
+        color = colors[f["role"]]
+        along = (f["pts"] - f["c"]) @ f["d"]
+        # Draw only observed spans, not bridges through an occlusion.
+        coords = np.sort(along)
+        gaps = np.flatnonzero(np.diff(coords) > max(3, 0.004 * np.hypot(w, h)))
+        for span in np.split(coords, gaps + 1):
+            a, b = np.rint(f["c"] + np.array([span[0], span[-1]])[:, None] * f["d"]).astype(int)
+            cv2.line(ov, tuple(a), tuple(b), color, 2, cv2.LINE_AA)
+        cv2.putText(ov, str(i), tuple(np.rint(f["c"]).astype(int)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2, cv2.LINE_AA)
 
-    # 越位带:防守线与进攻线之间的区域
-    (ax0, ay0), (ax1, ay1) = ray_endpoints(vp, p_atk, W)
-    (dx0, dy0), (dx1, dy1) = ray_endpoints(vp, p_def, W)
-    band = np.array([[ax0, ay0], [ax1, ay1], [dx1, dy1], [dx0, dy0]], np.int32)
-    shade = ov.copy()
-    col_band = {"off": (60, 60, 230), "on": (80, 200, 80), "close": (0, 170, 250)}[vkey]
-    cv2.fillPoly(shade, [band], col_band)
-    ov = cv2.addWeighted(shade, 0.25, ov, 0.75, 0)
+    def draw_ray(p, color, thickness):
+        d = p - vp
+        length = np.linalg.norm(d)
+        if not length:
+            return
+        d *= 2 * np.hypot(w, h) / length
+        a, b = np.rint([p - d, p + d]).astype(int)
+        ok, a, b = cv2.clipLine((0, 0, w, h), tuple(a), tuple(b))
+        if ok:
+            cv2.line(ov, a, b, color, thickness, cv2.LINE_AA)
 
-    for f in fits:  # 参照线(细绿)
-        c, d = f["c"], f["d"]
-        q0, q1 = c - d * 400, c + d * 400
-        cv2.line(ov, tuple(np.int32(q0)), tuple(np.int32(q1)), (0, 200, 0), 1, cv2.LINE_AA)
-
-    def draw_ray(p, color, thick):
-        a, b = ray_endpoints(vp, p, W)
-        cv2.line(ov, (int(a[0]), int(round(a[1]))), (int(b[0]), int(round(b[1]))),
-                 color, thick, cv2.LINE_AA)
-
-    draw_ray(p_def, (0, 0, 255), 3)        # 防守越位线:红
-    draw_ray(p_atk, (255, 200, 0), 3)      # 进攻队员线:青蓝
-    for nm, p in extras:
-        if "球" in nm:
-            draw_ray(p, (0, 230, 230), 1)
-    for p, col in [(p_def, (0, 0, 255)), (p_atk, (255, 200, 0))]:
-        cv2.circle(ov, tuple(np.int32(p)), 5, col, -1, cv2.LINE_AA)
-        cv2.circle(ov, tuple(np.int32(p)), 5, (255, 255, 255), 1, cv2.LINE_AA)
-
-    verdict = {"off": "OFFSIDE", "on": "ONSIDE", "close": "TOO CLOSE TO CALL"}[vkey]
-    ppm = cfg.get("px_per_m_at_attacker")
-    txt = f"{verdict}  {margin:+.0f}px"
-    if ppm:
-        txt += f" ({margin / ppm:+.2f} m)"
-    if p_off == p_off:
-        txt += f"  P(off)={p_off * 100:.0f}%"
-    col_txt = {"off": (60, 60, 255), "on": (80, 220, 80), "close": (0, 190, 255)}[vkey]
-    cv2.rectangle(ov, (20, 20), (900, 92), (30, 30, 30), -1)
-    cv2.putText(ov, txt, (36, 62), cv2.FONT_HERSHEY_SIMPLEX, 1.1, col_txt, 3, cv2.LINE_AA)
-    cv2.putText(ov, f"VP=({vp[0]:.0f},{vp[1]:.0f})  red=defender line  cyan=attacker",
-                (36, 84), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 200), 1, cv2.LINE_AA)
-
-    # 双脚部特写 inset
-    def inset(center, zoom, size):
-        x0 = int(np.clip(center[0] - size // 2, 0, W - size))
-        y0 = int(np.clip(center[1] - size // 2, 0, H - size))
-        return cv2.resize(ov[y0:y0 + size, x0:x0 + size], (size * zoom, size * zoom),
-                          interpolation=cv2.INTER_LANCZOS4)
-    s = 110
-    ins_d, ins_a = inset(p_def, 3, s), inset(p_atk, 3, s)
-    for ins, x_at, label in [(ins_a, 20, "attacker"), (ins_d, 40 + s * 3, "defender")]:
-        y_at = H - s * 3 - 20
-        cv2.rectangle(ov, (x_at - 3, y_at - 3), (x_at + s * 3 + 3, y_at + s * 3 + 3),
-                      (255, 255, 255), 2)
-        ov[y_at:y_at + s * 3, x_at:x_at + s * 3] = ins
-        cv2.putText(ov, label, (x_at + 6, y_at + 24), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7, (255, 255, 255), 2, cv2.LINE_AA)
-    cv2.imwrite(out_path, ov)
+    if vp is not None and pts is not None:
+        trial = verdict in ("unverified", "no_samples")
+        for p, color in zip(pts, ((0, 0, 255), (255, 200, 0))):
+            color = (170, 170, 170) if trial else color
+            draw_ray(p, color, 1 if trial else 3)
+            cv2.circle(ov, tuple(np.rint(p).astype(int)), 5, color, -1, cv2.LINE_AA)
+        for name, p in extras:
+            if "球" in name:
+                draw_ray(p, (0, 230, 230), 1)
+    labels = {"off": "OFFSIDE", "on": "ONSIDE", "close": "TOO CLOSE TO CALL",
+              "failed": "GEOMETRY FAILED", "unverified": "UNVERIFIED (TRIAL ONLY)",
+              "no_samples": "NO VALID SAMPLES (TRIAL ONLY)"}
+    title = labels[verdict]
+    if p_off is not None:
+        title += f" | {margin:+.1f}px | P(off)={p_off:.0%}"
+    for i, f in enumerate(fits, 1):
+        if reason.endswith(": " + f["name"]):
+            reason = reason.removesuffix(f["name"]) + f"marking #{i}"
+            break
+    text = [title, reason, "Green: fit/leave-one-out   Blue: holdout   Gray: duplicate/trial"]
+    cv2.rectangle(ov, (0, 0), (w - 1, 76), (30, 30, 30), -1)
+    for i, line in enumerate(text):
+        line = line.encode("ascii", "replace").decode()
+        width = cv2.getTextSize(line, cv2.FONT_HERSHEY_SIMPLEX, 1, 1)[0][0]
+        cv2.putText(ov, line, (8, 21 + 23 * i), cv2.FONT_HERSHEY_SIMPLEX,
+                    min(0.65, (w - 16) / max(1, width)), (230, 230, 230), 1, cv2.LINE_AA)
+    return ov
 
 
 # ---------------------------------------------------------------- picker
 
-def pick_mode(cfg_path, image_path=None, mc_iters=4000, players_only=False):
+def pick_mode(cfg_path, image_path=None, mc_iters=4000, players_only=False, auto=False, out_path=None):
     import os
     if not sys.stdin.isatty():
         sys.exit("取点模式需要交互式终端(能敲键盘回答提示)。\n"
                  "请在普通终端窗口里运行:\n"
-                 f"  python var_offside.py {cfg_path} --pick"
+                 f"  python var_offside.py {cfg_path} " + ("--pick-auto" if auto else "--pick")
                  + (f" --image {image_path}" if image_path else ""))
     import matplotlib
-    try:
-        matplotlib.use("QtAgg")
-    except Exception:
-        matplotlib.use("TkAgg")
     import matplotlib.pyplot as plt
 
     base = {}
@@ -457,6 +423,8 @@ def pick_mode(cfg_path, image_path=None, mc_iters=4000, players_only=False):
         while True:
             print(prompt + "  (左键取点,右键撤销;取完在图像窗口内按回车结束)")
             pts, artists = collect(n, color, marker)
+            if not plt.fignum_exists(fig.number):
+                sys.exit("已取消取点，未写入配置。")
             if not pts and allow_empty:
                 return []
             if len(pts) >= want:
@@ -488,17 +456,50 @@ def pick_mode(cfg_path, image_path=None, mc_iters=4000, players_only=False):
         if not base.get("parallel_lines"):
             sys.exit(f"{cfg_path} 里没有参照线,无法只更新球员点。先跑一次完整 --pick。")
         cfg = base
-        image_changed = base.get("image") != img_path
+        image_changed = os.path.realpath(base["image"]) != os.path.realpath(img_path)
         cfg["image"] = img_path
         print("\n== 复用已有参照线,只更新球员/参考点 ==")
         print("   前提:此帧与标定帧机位姿态相同(未转动未变焦)!")
         if image_changed:
-            print("\n== 图片已更换,重新确认球门线参考点 ==")
-            cfg["goal_ref"] = clicks("在真实球门线上任取 1 点(用于确定哪一侧是球门方向)",
-                                     n=1, color="yellow", need=1)[0]
+            sys.exit("新图像不能复用旧像素参照线。请改用 --pick-auto 或 --pick。")
     else:
         cfg = {"image": img_path, "parallel_lines": []}
-    if not players_only:
+    if auto:
+        specs = detect_specs(img, fit_reference, build_features)
+        features = build_features(img)
+        scale = np.hypot(*img.shape[:2])
+        candidates = [(spec, f) for spec in specs
+                      if (f := fit_reference(features, spec, scale)) is not None]
+        fits = [f for _, f in candidates]
+        groups = families(fits, img.shape)
+        midfield = midfield_candidates(img, fits) if groups else set()
+        group = choose_family(fits, groups, img.shape, midfield=midfield)
+        if group is None and any(len(g) >= 3 for g in groups):
+            artists = []
+            for f in fits:
+                a, b = segment(f)
+                artists += ax.plot(*zip(a, b), color="cyan", lw=1, alpha=0.55)
+            fig.canvas.draw_idle()
+            confirmed = clicks("点一下当前比赛场地的中线；中线不在画面时点球门线或禁区前沿。"
+                               "回车跳过并手画", n=1, allow_empty=True)
+            group = choose_family(fits, groups, img.shape, np.array(confirmed[0])) if confirmed else None
+            for artist in artists:
+                artist.remove()
+        if group is None:
+            print("自动找线未取得三条可独立校验的同族标线，或场地方向仍有歧义。切换手动模式。")
+            auto = False
+        else:
+            holdout = next((i for i in reversed(group) if i not in midfield), group[-1])
+            for i in group:
+                spec, f = candidates[i]
+                spec["check_only"] = (i == holdout)
+                cfg["parallel_lines"].append(spec)
+                a, b = segment(f)
+                ax.plot(*zip(a, b), color="deepskyblue" if spec["check_only"] else "lime", lw=2)
+            fig.canvas.draw_idle()
+            print("自动参考线（绿：拟合，蓝：独立留出）：" +
+                  "、".join(spec["name"] for spec in cfg["parallel_lines"]))
+    if not players_only and not auto:
         print("\n== 第 1 步:平行参照线(与真实球门线 3D 平行的线,至少 2 条,越多越稳)==")
         print("   可选:球门线本身、大禁区前沿线、真门横梁、中线、对面球门线。")
         print("   切勿使用:备用球门、其他场地的线、跑道/装饰线!颜色自动识别。")
@@ -520,8 +521,9 @@ def pick_mode(cfg_path, image_path=None, mc_iters=4000, players_only=False):
                 {"name": f"参照线{k}", "feature": feat, "axis": axis,
                  "anchors": pts, "win": 6, "barw": 4, "minc": 4.0})
 
+    if not players_only:
         print("\n== 第 2 步:球门线参考点 ==")
-        cfg["goal_ref"] = clicks("在真实球门线上任取 1 点(用于确定哪一侧是球门方向)",
+        cfg["goal_ref"] = clicks("在进攻目标球门线上点 1 点；若球门线出画，就在球员前方、靠目标球门侧的草地上点 1 点",
                                  n=1, color="yellow", need=1)[0]
 
     print("\n== 第 3 步:防守队员(判罚基准)==")
@@ -551,13 +553,15 @@ def pick_mode(cfg_path, image_path=None, mc_iters=4000, players_only=False):
               f"空={'沿用 %.0f' % old if old else '只报像素'}): ").strip()
     if s:
         cfg["px_per_m_at_attacker"] = float(s)
+    elif old:
+        cfg["px_per_m_at_attacker"] = old
     cfg["sigma_player_px"] = cfg.get("sigma_player_px", 2.5)
 
     json.dump(cfg, open(cfg_path, "w"), ensure_ascii=False, indent=2)
     print(f"\n配置已写入 {cfg_path}(线名/球员名可在文件里改)")
     plt.ioff()
     plt.close(fig)
-    out = os.path.splitext(cfg["image"])[0] + "_overlay.png"   # 结果输出到图片同目录
+    out = out_path or os.path.splitext(cfg["image"])[0] + "_overlay.png"   # 结果输出到图片同目录
     run(cfg, mc_iters, out)
 
 
@@ -565,13 +569,20 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("config")
     ap.add_argument("--mc", type=int, default=4000)
-    ap.add_argument("--out", default="var_overlay.png")
-    ap.add_argument("--pick", action="store_true")
-    ap.add_argument("--pick-players", action="store_true",
-                    help="复用配置里的参照线,只重新点选球员/参考点(要求机位姿态与标定帧相同)")
+    ap.add_argument("--out")
+    picker = ap.add_mutually_exclusive_group()
+    picker.add_argument("--pick", action="store_true")
+    picker.add_argument("--pick-auto", action="store_true",
+                        help="在当前关键帧找球场标线，必要时确认线族，再手动点选球员")
+    picker.add_argument("--pick-players", action="store_true",
+                    help="仅在同一张图像上复用已有参照线，重新点选球员/参考点")
     ap.add_argument("--image", help="取点模式下指定新图像路径")
     args = ap.parse_args()
-    if args.pick or args.pick_players:
-        pick_mode(args.config, args.image, args.mc, players_only=args.pick_players)
+    if args.mc < 0:
+        ap.error("--mc must be nonnegative")
+    if args.pick or args.pick_players or args.pick_auto:
+        pick_mode(args.config, args.image, args.mc, players_only=args.pick_players,
+                  auto=args.pick_auto, out_path=args.out)
     else:
-        run(json.load(open(args.config)), args.mc, args.out)
+        with open(args.config) as config:
+            run(json.load(config), args.mc, args.out or "var_overlay.png")
