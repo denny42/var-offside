@@ -1,4 +1,4 @@
 numpy
 opencv-python-headless
-matplotlib        # 交互取点界面(--pick / --pick-players)
+matplotlib        # 交互取点界面(--pick / --pick-auto / --pick-players)
 PySide6           # matplotlib 的 Qt 后端;无 GUI 需求可不装
